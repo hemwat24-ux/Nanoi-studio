@@ -1,0 +1,178 @@
+<!DOCTYPE html>
+<html lang="th">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Photobooth</title>
+<style>
+body{font-family:sans-serif;text-align:center;margin:0;padding:16px;background:#111;color:#fff}
+button,select{font-size:20px;padding:12px 20px;margin:6px;border-radius:10px;border:0}
+.hide{display:none}
+#cam{position:relative;max-width:640px;margin:auto}
+video{width:100%;aspect-ratio:4/3;object-fit:cover}
+#count{position:absolute;inset:0;display:flex;align-items:center;justify-content:center;font-size:120px;text-shadow:0 0 12px #000}
+.frame{width:28%;max-width:160px;min-height:80px;background:#333;color:#fff;padding:8px}
+.frame img{width:100%}
+#result{max-width:90%;max-height:55vh}
+#qr{display:inline-block;background:#fff;padding:16px;margin:12px}
+</style>
+</head>
+<body>
+<section id="pick"><h2>เลือกกรอบ</h2><div id="frames"></div></section>
+
+<section id="shoot" class="hide">
+  <div>
+    <button class="camBtn" data-type="user">กล้องหน้า</button>
+    <button class="camBtn" data-type="environment">กล้องหลัง</button>
+    <button class="camBtn" data-type="external">กล้องใหญ่</button>
+    <select id="camSelect"></select>
+  </div>
+  <div id="cam"><video id="video" autoplay playsinline muted></video><div id="count"></div></div>
+  <h3 id="status"></h3>
+  <button id="snap">ถ่าย</button>
+  <button id="undo">ลบรูปล่าสุด</button>
+  <button id="back">เปลี่ยนกรอบ</button>
+</section>
+
+<section id="done" class="hide">
+  <img id="result"><br>
+  <div id="qr"></div>
+  <p id="msg"></p>
+  <button id="retake">ถ่ายใหม่</button>
+  <button id="next">คนถัดไป</button>
+</section>
+
+<script src="https://cdn.jsdelivr.net/npm/peerjs@1.5.4/dist/peerjs.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/qrcodejs/1.0.0/qrcode.min.js"></script>
+<script>
+const FRAMES = ['frame1.png','frame2.png','frame3.png'];
+const $ = id => document.getElementById(id);
+const show = id => ['pick','shoot','done'].forEach(s => $(s).classList.toggle('hide', s!==id));
+const q = new URLSearchParams(location.search);
+q.get('p') ? receiver() : booth();
+
+function receiver(){
+  document.body.innerHTML = '<p id="m">กำลังรับรูป...</p>';
+  const fail = () => { const m = $('m'); if (m) m.textContent = 'รับรูปไม่ได้ ลองเปลี่ยนเน็ตแล้วสแกนใหม่'; };
+  const timer = setTimeout(fail, 20000);
+  const peer = new Peer();
+  peer.on('error', fail);
+  peer.on('open', () => {
+    const c = peer.connect(q.get('p'), {reliable:true});
+    c.on('open', () => c.send(q.get('t')));
+    c.on('data', data => {
+      clearTimeout(timer);
+      const url = URL.createObjectURL(new Blob([data], {type:'image/jpeg'}));
+      document.body.innerHTML =
+        `<p>กดค้างที่รูปเพื่อบันทึก</p><img src="${url}" style="max-width:100%"><br>
+         <a href="${url}" download="photobooth.jpg" style="color:#6cf">ดาวน์โหลด</a>`;
+    });
+  });
+}
+
+function booth(){
+  let frame, stream, shots = [], blob = null, token = null, busy = false;
+  const video = $('video');
+  const peer = new Peer();
+  peer.on('disconnected', () => peer.reconnect());
+  peer.on('connection', c => c.on('data', async t => {
+    if (blob && t === token) c.send(await blob.arrayBuffer());
+  }));
+
+  const keepAwake = () => navigator.wakeLock?.request('screen').catch(() => {});
+  document.addEventListener('visibilitychange', () => { if (!document.hidden) keepAwake(); });
+
+  FRAMES.forEach((src, i) => {
+    const b = document.createElement('button');
+    b.className = 'frame';
+    b.innerHTML = `<img src="${src}" alt="กรอบ ${i+1}">`;
+    b.onclick = async () => {
+      frame = src; reset(); keepAwake();
+      if (!stream) await startCam({facingMode:'user'});
+      video.play();
+    };
+    $('frames').appendChild(b);
+  });
+
+  const cameras = async () =>
+    (await navigator.mediaDevices.enumerateDevices()).filter(d => d.kind==='videoinput');
+  const builtIn = /front|back|facetime|desk|หน้า|หลัง|โต๊ะ/i;
+
+  async function startCam(want){
+    try {
+      if (stream) stream.getTracks().forEach(t => t.stop());
+      stream = await navigator.mediaDevices.getUserMedia({video:{...want, width:{ideal:1920}}});
+      video.srcObject = stream;
+      const track = stream.getVideoTracks()[0];
+      const mirror = track.getSettings().facingMode === 'user' || /front|หน้า/i.test(track.label);
+      video.style.transform = mirror ? 'scaleX(-1)' : 'none';
+      $('camSelect').innerHTML = (await cameras())
+        .map(d => `<option value="${d.deviceId}">${d.label}</option>`).join('');
+      $('camSelect').value = track.getSettings().deviceId;
+      await video.play();
+    } catch(e) { stream = null; alert('เปิดกล้องไม่ได้: ' + e.message); }
+  }
+  $('camSelect').onchange = e => startCam({deviceId:{exact:e.target.value}});
+
+  document.querySelectorAll('.camBtn').forEach(b => b.onclick = async () => {
+    const type = b.dataset.type;
+    if (type !== 'external') return startCam({facingMode:{exact:type}});
+    const ext = (await cameras()).find(d => d.label && !builtIn.test(d.label));
+    if (ext) startCam({deviceId:{exact:ext.deviceId}});
+    else alert('ไม่พบกล้องใหญ่ ตรวจสายแล้วกดใหม่');
+  });
+
+  const update = () => $('status').textContent = `รูปที่ ${shots.length+1} / 3`;
+  const wait = ms => new Promise(r => setTimeout(r, ms));
+  const lock = v => {
+    busy = v;
+    document.querySelectorAll('#shoot button, #shoot select').forEach(e => e.disabled = v);
+  };
+  function reset(){ shots = []; blob = null; token = null; update(); show('shoot'); }
+
+  $('snap').onclick = async () => {
+    if (busy || !video.videoWidth) return;
+    lock(true);
+    for (let n=3; n>0; n--){ $('count').textContent = n; await wait(1000); }
+    $('count').textContent = '';
+    shots.push(grab());
+    if (shots.length < 3) update(); else await compose();
+    lock(false);
+  };
+  $('undo').onclick = () => { shots.pop(); update(); };
+  $('back').onclick = () => show('pick');
+  $('retake').onclick = () => { reset(); video.play(); };
+  $('next').onclick = () => { shots = []; blob = null; token = null; show('pick'); };
+
+  function grab(){
+    const c = document.createElement('canvas');
+    c.width = 1080; c.height = 810;
+    const vw = video.videoWidth, vh = video.videoHeight;
+    const s = Math.max(1080/vw, 810/vh);
+    c.getContext('2d').drawImage(video, (1080-vw*s)/2, (810-vh*s)/2, vw*s, vh*s);
+    return c;
+  }
+
+  async function compose(){
+    const c = document.createElement('canvas');
+    c.width = 1200; c.height = 3000;
+    const x = c.getContext('2d');
+    x.fillStyle = '#fff'; x.fillRect(0,0,1200,3000);
+    shots.forEach((s,i) => x.drawImage(s, 60, 60 + i*870));
+    const img = new Image(); img.src = frame;
+    try { await img.decode(); x.drawImage(img,0,0,1200,3000); } catch(e) {}
+    blob = await new Promise(r => c.toBlob(r, 'image/jpeg', 0.85));
+    token = Math.random().toString(36).slice(2);
+    $('result').src = URL.createObjectURL(blob);
+    $('qr').innerHTML = '';
+    if (peer.open) {
+      new QRCode($('qr'), {width:240, height:240,
+        text: `${location.origin}${location.pathname}?p=${peer.id}&t=${token}`});
+      $('msg').textContent = 'สแกนเพื่อรับรูป';
+    } else $('msg').textContent = 'เน็ตหลุด กดถ่ายใหม่เมื่อเน็ตกลับมา';
+    show('done');
+  }
+}
+</script>
+</body>
+</html>
